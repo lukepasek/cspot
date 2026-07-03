@@ -94,10 +94,13 @@ void PlainConnection::connect(const std::string& apAddress) {
     ::close(this->apSock);
 #endif
     apSock = -1;
-    throw std::runtime_error("Can't connect to spotify servers");
   }
 
   freeaddrinfo(airoot);
+
+  if (apSock < 0) {
+    throw std::runtime_error("Can't connect to spotify servers");
+  }
   CSPOT_LOG(debug, "Connected to spotify server");
 }
 

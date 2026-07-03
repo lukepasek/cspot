@@ -51,7 +51,7 @@ static long vorbisTellCb(TrackPlayer* self) {
 TrackPlayer::TrackPlayer(std::shared_ptr<cspot::Context> ctx,
                          std::shared_ptr<cspot::TrackQueue> trackQueue,
                          EOFCallback eof, TrackLoadedCallback trackLoaded)
-    : bell::Task("cspot_player", 48 * 1024, 5, 1) {
+    : bell::Task("cspot_player", 48 * 1024, 8, 1) {
   this->ctx = ctx;
   this->eofCallback = eof;
   this->trackLoaded = trackLoaded;
@@ -116,6 +116,7 @@ void TrackPlayer::runTask() {
   int trackOffset = 0;
   bool eof = false;
   bool endOfQueueReached = false;
+  std::string lastTrackId;
 
   while (isRunning) {
     // Ensure we even have any tracks to play
@@ -130,6 +131,7 @@ void TrackPlayer::runTask() {
       track = nullptr;
       pendingReset = false;
       inFuture = false;
+      lastTrackId.clear();
     }
 
     endOfQueueReached = false;
@@ -169,6 +171,14 @@ void TrackPlayer::runTask() {
     }
 
     CSPOT_LOG(info, "Got track ID=%s", track->identifier.c_str());
+
+    // Skip re-opening the same track stream
+    if (currentTrackStream != nullptr &&
+        lastTrackId == track->identifier) {
+      CSPOT_LOG(info, "Track already loaded, skipping re-open");
+      continue;
+    }
+    lastTrackId = track->identifier;
 
     currentSongPlaying = true;
 
@@ -257,6 +267,7 @@ void TrackPlayer::runTask() {
       // always move back to LOADING (ensure proper seeking after last track has been loaded)
       currentTrackStream = nullptr;
       track->loading = false;
+      lastTrackId.clear();
     }
 
     if (eof) {

@@ -94,6 +94,7 @@ class TrackQueue : public bell::Task {
 
   std::shared_ptr<bell::WrappedSemaphore> playableSemaphore;
   std::atomic<bool> notifyPending = false;
+  std::atomic<bool> preloadGate = false;  // when true, allow next-track preloading
 
   void runTask() override;
   void stopTask();

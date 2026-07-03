@@ -8,6 +8,7 @@
 
 #include "AccessKeyFetcher.h"
 #include "BellTask.h"
+#include "BellUtils.h"
 #include "CDNAudioFile.h"
 #include "CSpotContext.h"
 #include "HTTPClient.h"
@@ -278,38 +279,141 @@ void QueuedTrack::stepLoadCDNUrl(const std::string& accessKey) {
   // Request CDN URL
   CSPOT_LOG(info, "Received access key, fetching CDN URL...");
 
-  try {
+  // Resolve spclient endpoint (avoids rate limits on public api.spotify.com)
+  static std::string spClientHost;
+  if (spClientHost.empty()) {
+    try {
+      CSPOT_LOG(info, "Resolving spclient endpoint...");
+      auto apReq = bell::HTTPClient::get(
+          "https://apresolve.spotify.com/?type=spclient");
+      if (apReq) {
+        std::string_view apBody = apReq->body();
+#ifdef BELL_ONLY_CJSON
+        cJSON* apJson = cJSON_Parse(apBody.data());
+        if (apJson) {
+          cJSON* spList = cJSON_GetObjectItem(apJson, "spclient");
+          if (spList && cJSON_GetArraySize(spList) > 0) {
+            spClientHost = cJSON_GetArrayItem(spList, 0)->valuestring;
+            // Remove trailing port if present (e.g. ":443")
+            auto colonPos = spClientHost.rfind(':');
+            if (colonPos != std::string::npos && colonPos > 5) {
+              spClientHost = spClientHost.substr(0, colonPos);
+            }
+          }
+          cJSON_Delete(apJson);
+        }
+#else
+        auto apJson = nlohmann::json::parse(apBody);
+        std::string raw = apJson["spclient"][0];
+        auto colonPos = raw.rfind(':');
+        if (colonPos != std::string::npos && colonPos > 5) {
+          spClientHost = raw.substr(0, colonPos);
+        } else {
+          spClientHost = raw;
+        }
+#endif
+      }
+    } catch (...) {
+      CSPOT_LOG(error, "Failed to resolve spclient, using fallback");
+    }
+    if (spClientHost.empty()) {
+      spClientHost = "gew1-spclient.spotify.com";  // fallback
+    }
+    CSPOT_LOG(info, "Using spclient: %s", spClientHost.c_str());
+  }
 
-    std::string requestUrl = string_format(
-        "https://api.spotify.com/v1/storage-resolve/files/audio/interactive/"
-        "%s?alt=json&product=9",
-        bytesToHexString(fileId).c_str());
+  std::string requestUrl = string_format(
+      "https://%s/storage-resolve/files/audio/interactive/"
+      "%s?version=10000000&product=9&platform=39&alt=json",
+      spClientHost.c_str(),
+      bytesToHexString(fileId).c_str());
 
-    auto req = bell::HTTPClient::get(
-        requestUrl, {bell::HTTPClient::ValueHeader(
-                        {"Authorization", "Bearer " + accessKey})});
+  const int maxRetries = 5;
+  int retryDelay = 1000;  // start at 1 second
 
-    // Wait for response
-    std::string_view result = req->body();
+  for (int attempt = 0; attempt < maxRetries; attempt++) {
+    try {
+      if (attempt > 0) {
+        CSPOT_LOG(info, "CDN fetch retry %d/%d after %dms delay",
+                  attempt + 1, maxRetries, retryDelay);
+        BELL_SLEEP_MS(retryDelay);
+        retryDelay = std::min(retryDelay * 2, 10000);  // exponential backoff, max 10s
+      }
+
+      auto req = bell::HTTPClient::get(
+          requestUrl, {bell::HTTPClient::ValueHeader(
+                          {"Authorization", "Bearer " + accessKey})});
+
+      if (!req) {
+        CSPOT_LOG(error, "CDN fetch: HTTPClient::get returned null");
+        continue;
+      }
+
+      int httpStatus = req->statusCode();
+      std::string_view result = req->body();
+      CSPOT_LOG(info, "CDN response: HTTP %d, %d bytes", httpStatus, (int)result.size());
+
+      // Handle rate limiting
+      if (httpStatus == 429) {
+        CSPOT_LOG(info, "CDN fetch: rate limited (429), will retry...");
+        // Check for Retry-After header
+        auto retryAfter = req->header("retry-after");
+        if (retryAfter.size() > 0) {
+          int retryAfterSec = std::stoi(std::string(retryAfter));
+          retryDelay = retryAfterSec * 1000;
+          CSPOT_LOG(info, "Server requested retry after %d seconds", retryAfterSec);
+        }
+        continue;
+      }
+
+      // Handle other HTTP errors
+      if (httpStatus >= 400) {
+        CSPOT_LOG(error, "CDN fetch: HTTP error %d", httpStatus);
+        if (result.size() < 500) {
+          CSPOT_LOG(error, "CDN error body: %.*s", (int)result.size(), result.data());
+        }
+        if (httpStatus >= 500) {
+          continue;  // Retry on server errors
+        }
+        // Client errors (4xx except 429) are not retryable
+        state = State::FAILED;
+        loadedSemaphore->give();
+        return;
+      }
 
 #ifdef BELL_ONLY_CJSON
-    cJSON* jsonResult = cJSON_Parse(result.data());
-    cdnUrl = cJSON_GetArrayItem(cJSON_GetObjectItem(jsonResult, "cdnurl"), 0)
-                 ->valuestring;
-    cJSON_Delete(jsonResult);
+      cJSON* jsonResult = cJSON_Parse(result.data());
+      if (!jsonResult) {
+        CSPOT_LOG(error, "CDN fetch: cJSON_Parse failed");
+        continue;
+      }
+      cJSON* cdnurlArr = cJSON_GetObjectItem(jsonResult, "cdnurl");
+      if (!cdnurlArr || cJSON_GetArraySize(cdnurlArr) == 0) {
+        CSPOT_LOG(error, "CDN fetch: no 'cdnurl' in response");
+        cJSON_Delete(jsonResult);
+        continue;
+      }
+      cdnUrl = cJSON_GetArrayItem(cdnurlArr, 0)->valuestring;
+      cJSON_Delete(jsonResult);
 #else
-    auto jsonResult = nlohmann::json::parse(result);
-    cdnUrl = jsonResult["cdnurl"][0];
+      auto jsonResult = nlohmann::json::parse(result);
+      cdnUrl = jsonResult["cdnurl"][0];
 #endif
 
-    CSPOT_LOG(info, "Received CDN URL, %s", cdnUrl.c_str());
-    state = State::READY;
-    loadedSemaphore->give();
-  } catch (...) {
-    CSPOT_LOG(error, "Cannot fetch CDN URL");
-    state = State::FAILED;
-    loadedSemaphore->give();
+      CSPOT_LOG(info, "Received CDN URL, %s", cdnUrl.c_str());
+      state = State::READY;
+      loadedSemaphore->give();
+      return;
+    } catch (const std::exception& e) {
+      CSPOT_LOG(error, "CDN fetch attempt %d exception: %s", attempt + 1, e.what());
+    } catch (...) {
+      CSPOT_LOG(error, "CDN fetch attempt %d: unknown exception", attempt + 1);
+    }
   }
+
+  CSPOT_LOG(error, "CDN fetch failed after %d attempts", maxRetries);
+  state = State::FAILED;
+  loadedSemaphore->give();
 }
 
 void QueuedTrack::expire() {
@@ -365,7 +469,7 @@ void QueuedTrack::stepLoadMetadata(
 
 TrackQueue::TrackQueue(std::shared_ptr<cspot::Context> ctx,
                        std::shared_ptr<cspot::PlaybackState> state)
-    : bell::Task("CSpotTrackQueue", 1024 * 32, 2, 1),
+    : bell::Task("CSpotTrackQueue", 1024 * 32, 2, 0),
       playbackState(state),
       ctx(ctx) {
   accessKeyFetcher = std::make_shared<cspot::AccessKeyFetcher>(ctx);
@@ -494,8 +598,9 @@ void TrackQueue::processTrack(std::shared_ptr<QueuedTrack> track) {
       track->stepLoadCDNUrl(accessKey);
 
       if (track->state == QueuedTrack::State::READY) {
-        if (preloadedTracks.size() < MAX_TRACKS_PRELOAD) {
-          // Queue a new track to preload
+        if (preloadedTracks.size() < MAX_TRACKS_PRELOAD &&
+            preloadGate.load()) {
+          // Queue a new track to preload (gated on buffer fill)
           queueNextTrack(preloadedTracks.size());
         }
       }
